@@ -7,6 +7,14 @@ Nintendo's. Emulators can't use Nintendo Switch Online, so this is the only way 
 You need your own legal copy of F-Zero 99, your own keys and firmware, and a server to connect to.
 This repository contains **no Nintendo code or assets**.
 
+The repository has three parts:
+
+| Part | What it is | License |
+|---|---|---|
+| `make_patch.py`, `patches/` | The game patch | MIT |
+| [`server/`](server/) | A community server you can run yourself: login, matchmaking and the race server | AGPL-3.0, based on kinnay/SMB35 |
+| [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | The online protocol, as reverse-engineered | |
+
 ## What the patch changes
 
 Each `.ips` file is 86 bytes and replaces a few short text strings in the game's executable:
@@ -22,7 +30,7 @@ It doesn't add or change any code.
 | Game version | Build ID | Status |
 |---|---|---|
 | 1.0.0 | `83F7DC0EC25FEEB664A67712D85C7329137A155A` | tested in Eden: login, online menu, leaderboards |
-| 1.5.6 | `BBB005CC4AF2C31F187E70BCEEF2EEFC9114FE0D` | same patch, checked against the game files; not yet run |
+| 1.5.6 | `BBB005CC4AF2C31F187E70BCEEF2EEFC9114FE0D` | tested in Eden: full races against `server/` |
 
 ## Use
 
@@ -43,8 +51,21 @@ It doesn't add or change any code.
 
 ## Status
 
-Early. Login, the online menu and leaderboards work against the test server. Matchmaking and
-races have not been tested yet.
+With game 1.5.6 in Eden against `server/`, a full online race works for one player:
+
+- login and matchmaking;
+- the 99-player queue;
+- the track vote, with countdown and winner;
+- the race, with finish, crash-out and results;
+- optional AI racers.
+
+Not yet done:
+
+- **Multiplayer** between two games is untested.
+- **Points/XP on the results screen.**
+- **Mini Prix events** stop after the first race.
+
+See [`server/README.md`](server/README.md).
 
 ## Disclaimer
 
