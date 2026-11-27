@@ -9,12 +9,13 @@ This repository contains **no Nintendo code or assets**.
 
 ## What the patch changes
 
-Each `.ips` file is 60 bytes and replaces two text strings in the game's executable:
+Each `.ips` file is 86 bytes and replaces a few short text strings in the game's executable:
 
 | Original | Patched | Why |
 |---|---|---|
 | `g%08x-%%.s.n.srv.nintendo.net` | the server's address, e.g. `203.0.113.5:8080` | connect to the community server |
 | `https://%s/` | `http://%s/` | plain WebSocket, so the emulator's TLS layer isn't needed |
+| the game's NEX access key (2 copies) | `nex99fz0` | a public key of our own, so servers never need Nintendo's |
 
 It doesn't add or change any code.
 
