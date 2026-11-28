@@ -12,6 +12,7 @@ The repository has three parts:
 | Part | What it is | License |
 |---|---|---|
 | `make_patch.py`, `patches/` | The game patch | MIT |
+| `make_ai_patch.py` | Optional patch so the server's AI racers drive (built from your own game) | MIT |
 | [`server/`](server/) | A community server you can run yourself: login, matchmaking and the race server | AGPL-3.0, based on kinnay/SMB35 |
 | [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | The online protocol, as reverse-engineered | |
 
@@ -49,6 +50,19 @@ It doesn't add or change any code.
 3. In Eden: **Emulation > Configure > Network**, untick *Enable Airplane Mode*.
 4. Make sure the mod is ticked under the game's *Properties > Add-Ons*, start the game and press A.
 
+## Optional: AI racers that drive
+
+With `server/ --ai`, the race is filled with the game's own computer players, but in an online race the
+game never hands them a driver. `make_ai_patch.py` builds a small extra patch (1.5.6 only) that gives
+them the game's AI pilot at GO. It copies a few of the game's own instructions, so it is built from
+**your** copy and not shipped prebuilt:
+
+```
+python make_ai_patch.py <path to the 1.5.6 main executable as a flat image>
+```
+
+It writes the mod folders to `out/` (folder name `fz99 ai drive`); install them like the main patch.
+
 ## Status
 
 With game 1.5.6 in Eden against `server/`, a full online race works for one player:
@@ -57,12 +71,13 @@ With game 1.5.6 in Eden against `server/`, a full online race works for one play
 - the 99-player queue;
 - the track vote, with countdown and winner;
 - the race, with finish, crash-out and results;
-- optional AI racers.
+- optional AI racers (with the AI patch they drive, start in the start area and have names and pilot cards);
+- random race sizes and, optionally, the hidden Mystery tracks and the Frozen/Festival layouts.
 
 Not yet done:
 
 - **Multiplayer** between two games is untested.
-- **Points/XP on the results screen.**
+- **Results and XP:** the results screen lists no other racers and no XP is added yet.
 - **Mini Prix events** stop after the first race.
 
 See [`server/README.md`](server/README.md).

@@ -41,7 +41,8 @@ _p.add_argument("--dashboard-port", type=int, default=8082)
 _p.add_argument("--access-key", default="nex99fz0")
 _p.add_argument("--cert", help="TLS certificate chain (PEM); omit for plain WebSocket")
 _p.add_argument("--key", help="TLS private key (PEM)")
-_p.add_argument("--ai", type=int, default=0, help="AI racers (game fake players) added to every race, 0-98")
+_p.add_argument("--ai", default="0", help="AI racers added to every race: a number (0-98), or 'random' for a random race size each race (small 20-40, medium 41-70, large 71-99 racers in total)")
+_p.add_argument("--tracks", default="standard", help="comma list of vote layout groups: standard, mystery (hidden tracks), frozen (winter), festival, or all")
 CFG = _p.parse_args()
 CFG.eagle_scheme = "wss" if CFG.cert else "ws"
 
@@ -583,7 +584,9 @@ async def main():
 		prudp.PRUDPServerStream.process_login_request
 	)
 
-	async with eagle.serve(CFG.bind, CFG.eagle_port, context, CFG.ai) as eagle_mgr:
+	eagle.STAGES = eagle.stage_pool(CFG.tracks.split(","))
+	logging.info("Vote pool: %i layouts (%s)", len(eagle.STAGES), CFG.tracks)
+	async with eagle.serve(CFG.bind, CFG.eagle_port, context, -1 if CFG.ai == "random" else int(CFG.ai)) as eagle_mgr:
 		clients = ClientMgr()
 		matchmaker = MatchMaker(clients, eagle_mgr)
 		async with dashboard.serve(CFG.bind, CFG.dashboard_port, context, clients, matchmaker):

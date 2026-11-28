@@ -55,19 +55,35 @@ C→S = game to server, S→C = server to game.
 |---|---|---|---|
 | C→S | 70 | s64 | Echo it back. |
 | C→S | 71 | `int8:1 mode`, `int8:7 index`, bytes name, bytes settings (26), `uint8:3`, `uint8:1` | Race request. Mode 0: name is a layout. Mode 1: name is an event (e.g. `MiniPrix031`). The server relays it back as S→C 71. |
-| C→S | 26 | name[32] + player fields | Player info. |
+| C→S | 26 | name[32], u32, then u4 u4 u4 u5 u5 u1 u16 u16, 6 × u8, u3 u4 u4, u7, u1, 3 × u5 | Player info: the player's own roster fields (see below). The 6 × u8 are the **vote pair the game's schedule expects now** (GameScheduleV1), in wire 37's format. |
 | S→C | 28 | **s8 count + exactly 4 entries** | Roster. Entry = name[32] followed by fields of these bit widths: `4 4 4 1 5 5 5 3 1 8 8 16 16 16 16 5 7 4 7 8 8 8 5 5 5`. See the next table. |
 | S→C | 29 | 1 entry | Roster add, sent to the other players. |
-| C→S | 27 | — | Unknown. |
+| C→S | 27 | — | Sent once when the matchmaking (queue) scene starts. No reply needed. |
 
-Roster entry fields used by the game:
+Roster entry fields (meanings from the game's save keys and slot code):
 
 | Field | Meaning |
 |---|---|
+| 0 | Machine (0-3) |
+| 1 / 2 | Car colour / decal |
+| 3 | 0 |
+| 4 / 5 | Turbo colour / spin colour |
+| 6 | Pilot card border (0-26) |
+| 7 | AI start group (1-7); 0 places the AI on the track instead of the start area |
 | 8 | Fake-player (AI) flag |
-| 9 | Index into `FakePlayerInfoList` |
+| 9 | Index into `FakePlayerInfoList`; 255 for real players |
 | 10 | **Racer slot** (unique per racer) |
 | 11 | Node id (`0x402` = none) |
+| 12 | Points total (the results order uses it) |
+| 13 / 14 | Skill rating / level |
+| 15 | Pilot card car rotation |
+| 16 | Sum of four save counters (max 100) |
+| 17 | Team number (Team mode) |
+| 18 | Pilot card background (0-79) |
+| 19-21 | Pilot card badges (255 = none) |
+| 22-24 | Auto-emotes on KO / crash-out / finish (0 when emotes are off) |
+
+Fields 1, 2, 4, 5 and 3, 13, 14, 16, 22-24 come from the player's wire 26; 6, 15, 18-21 from wire 31.
 
 ### Vote
 
@@ -78,6 +94,7 @@ Roster entry fields used by the game:
 | S→C | 59 | s16 | **The countdown digit.** The server sends 5, 4 … 0, one per second. |
 | C→S | 56 | u8 | The player's highlighted option. |
 | S→C | 38 | — | End of vote; locks the choice. |
+| C→S | 34 | s8 | **The player's final vote**, sent in reply to 38 (the schedule's default if none was picked). Count these, then send 39. |
 | S→C | 39 | bytes: votes per option | Tally. The game then shows the winner. |
 
 ### Race decided and course load
@@ -85,9 +102,9 @@ Roster entry fields used by the game:
 | Dir | Wire | Payload | Meaning |
 |---|---|---|---|
 | S→C | 69 | s8 winner, bytes StageName, bytes settings | Race decided. |
-| S→C | 51 | bytes (≥ 30) | Race config (meaning unknown). |
-| S→C | 57 | bytes StageName, u32, s64 start time | With 69 and 51, this loads the course. **The AI cars start at this time.** |
-| C→S | 34 | s8 | Unknown. |
+| S→C | 51 | bytes (30) | The game's RaceSettings, packed little-endian: u16 position update frequency, f32 view size, u16 dot update rate, u16 type, u16 max ranks below safe rank, f32 max move rate, u16 × 3 snail spawn/takeover/control mode, f32 × 2 safe car progress (warning, referee). |
+| S→C | 57 | bytes StageName, u32 seed, s64 start time | With 69 and 51, this loads the course. The u32 is the **course random seed** (same for every player). **The AI cars start at this time.** |
+| C→S | 31 | s16, s8, u7 u5 u8 u8 u8 u5 | The player's pilot card for the chosen machine (background, border, badges, rotation). Relay to the others. |
 | C→S | 40 | s64 | Course loaded. |
 
 ### Race
@@ -96,10 +113,18 @@ Roster entry fields used by the game:
 |---|---|---|---|
 | S→C | 60 | s64 delay (ms) from the packet timestamp | Race start. **Must count down to the same moment as wire 57's start time.** |
 | C→S | 88 | every frame: race time (ms), x/y/z, 5 packed values, `f32` progress (laps), s16 | Player state. Relay it to the others as **S→C 87**: the first 9 fields, sourced from the sender's node. |
-| C→S | 47 | u32, u32 | Unknown counter during the race (score?). |
-| C→S | 61 | s8, s8 (seen `00 ff`) | Crashed out. |
+| C→S | 47 | u32, u32 | Every few seconds: Super Sparks collected, brawler points (LevelUpPoints `BrawlerPoints`: collide 1, spin attack 3, KO 25). |
+| C→S | 61 | s8, s8 | Crashed out: the racer's slot, and the slot of the car that last hit it (-1 = none). |
+| S→C | 73 | s8 count + **exactly 35** × (s8 slot, s8 place, s16 points, s16 energy) | Standings: sets each racer's place, points (the results order) and energy. 99 racers need three messages. |
 | S→C | 81 | u8 racer slot, s64 finish time | A player finished. Detected when progress reaches the lap count. |
 | S→C | 45 | — | Race over; the results screen follows. |
+
+Wires 78, 79, 82 and 83 are the scoring feed of **game type 1** (Team mode; the client checks
+`gameType == 1`). Normal 99 races are game type 0 and don't use them. In Team mode each client reports
+its five category totals (wire 82) and the server shares them (83 per category, 78 totals).
+
+**XP** is added by the game itself at the end of the race (`FUN_001b6504`): finish/rank-out/crash bonus,
+rank points for the player's place, KO points and category bonuses, from SystemData/LevelUpPoints.
 
 ## 26-byte race settings
 

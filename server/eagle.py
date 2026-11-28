@@ -41,6 +41,22 @@ STAGES = [
 ]
 
 
+# Wire 51 payload: the game's SystemData/RaceSettings (1.5.6 values), in the packed layout copied by
+# FUN_000f0278 into the struct parsed by FUN_000f0188 (field names from that parser), little-endian:
+RACE_SETTINGS_51 = struct.pack("<HfHHHfHHHff",
+	100,      # Position update frequency
+	3000.0,   # View size (u)
+	10,       # Update rate (frames it takes to update all player dots)
+	3,        # Type
+	20,       # Max ranks below safe rank
+	0.01,     # Max move rate
+	1,        # Snail spawn mode
+	3,        # Snail takeover mode
+	1,        # Snail control mode
+	0.8,      # Safe Car Progress for warning
+	0.9)      # Safe Car Progress for referee
+assert len(RACE_SETTINGS_51) == 30
+
 NOISY_RPCS = (87, 88)  # per-frame player state; not logged
 
 # Wire 88 (C->S, decoder case 0x48): player state, sent every frame during a race. Fields:
@@ -63,6 +79,51 @@ def parse_player_state(payload):
 			value = struct.unpack(">f", value.to_bytes(4, "big"))[0]
 		out.append(value)
 	return out
+
+
+# Machine selection in a roster entry (FUN_000e8298 -> player slot +4/+6/+5/+7/+0xc, the same bytes
+# the queue fills from the player's save in FUN_00175ea8): field 0 = machine (4 base machines), fields
+# 1 and 2 = two per-machine choices (unknown, 4 bits), fields 4 and 5 = two per-machine effects
+# (5 bits; the game has 28 thruster colours and 23 spin effects).
+# shortcut: conservative ranges until each field's meaning and limit are confirmed.
+def random_look():
+	# Machine, car colour (f1, 0-15), decal (f2), turbo colour (f4, 28), spin colour (f5, 23); then the
+	# pilot card (AchievementData counts): background f18 (80), border f6 (27), badges f19-21 (255 =
+	# none, like a player without badges), car rotation f15 (11 or 13 like the built-in rivals).
+	# Zeros there drew some AI cards as black boxes.
+	return {0: random.randrange(4), 1: random.randrange(4), 2: random.randrange(4),
+		4: random.randrange(23), 5: random.randrange(23),
+		18: random.randrange(80), 6: random.randrange(27), 19: 255, 20: 255, 21: 255,
+		15: random.choice((11, 13)),
+		# Field 7 (3 bits) -> slot +0x44: an AI racer's start group. FUN_00014ff0 gives a fake player
+		# start spot (value - 1); 0 means spot -1, i.e. no start-area spot (placed on the track).
+		7: random.randint(1, 7)}
+
+
+# --ai random: each race picks a size group, then a total number of racers in it.
+RACE_SIZE_GROUPS = ((20, 40), (41, 70), (71, 99))  # small, medium, large
+
+
+def pick_race_size():
+	low, high = random.choice(RACE_SIZE_GROUPS)
+	return random.randint(low, high)
+
+
+# Extra layout groups for --tracks (all in the 1.5.6 romfs StageData): Mystery_1-4 (TrackId 16-19),
+# StageList EventId 3 "Frozen" (winter) and EventId 2 "Festival" layouts.
+# shortcut: event mirror layouts are left out (the vote sends TrackType 0); add them once the
+# Mirror TrackType value is confirmed.
+def stage_pool(groups):
+	groups = {"standard", "mystery", "frozen", "festival"} if "all" in groups else set(groups)
+	pool = list(STAGES) if "standard" in groups else []
+	for track, variations in fz99_data.TRACK_STAGES.items():
+		for variation, name in variations.items():
+			if "Mirror" in name:
+				continue
+			if ("mystery" in groups and 16 <= track <= 19) or ("frozen" in groups and "Frozen" in name) 					or ("festival" in groups and "Festival" in name):
+				pool.append((track, variation, name.encode()))
+	assert len({t for t, _, _ in pool}) >= 2, "--tracks needs layouts on at least two tracks"
+	return pool
 
 
 def pick_vote_options():
@@ -336,6 +397,13 @@ class EagleServer:
 	def __init__(self, router, session_id, group=None, ai_players=0):
 		self.ai_players = ai_players  # AI fake players added to every roster (--ai)
 		self.fake_indexes = []
+		self.race_size = pick_race_size()
+		self.fake_names = {}  # racer slot -> AI player name
+		self.fake_looks = {}  # racer slot -> machine/cosmetic roster fields
+		self.real_looks = {}  # node id -> machine fields from the player's wire 26
+		self.final_votes = {}  # node id -> final vote (wire 34)
+		self.state_log_second = {}  # node id -> last second a wire-88 sample was logged
+		self.schedule_pairs = {}  # node id -> the vote pair the player's schedule expects (wire 26)
 		self.router = router
 		self.session_id = session_id
 		self.group = group  # task group for timed sequences (vote countdown)
@@ -349,6 +417,7 @@ class EagleServer:
 		self.race_start_time = 0
 		self.finished = {}  # node id -> finish time in ms (from wire 88 progress)
 		self.race_ended = False
+		self.race_stats = {}  # node id -> (a, b) from wire 47
 		self.race_started = False
 		self.clients = {}
 		self.node_id = 0
@@ -366,6 +435,7 @@ class EagleServer:
 			88: self.on_player_state,
 			61: self.on_crash_out,
 			31: self.on_logged,
+			47: self.on_race_stats,
 			34: self.on_race_state,
 			40: self.on_race_loaded,
 			71: self.on_request_start_new_race,
@@ -439,24 +509,41 @@ class EagleServer:
 	ENTRY_FAKE_FIELD, ENTRY_FAKE_INDEX_FIELD, ENTRY_SLOT_FIELD = 8, 9, 10
 
 	def write_entry(self, stream, node_id, slot=0, fake_index=None):
-		name = b"" if fake_index is not None else self.names.get(node_id, b"Player %i" %node_id)
+		if fake_index is not None:  # AI racer: a name from the game's own fake player list
+			name = self.fake_names.get(slot, b"")
+		else:
+			name = self.names.get(node_id, b"Player %i" %node_id)
 		for b in name[:32].ljust(32, b"\0"):
 			stream.bits(b, 8)
 		values = {self.ENTRY_NODE_FIELD: node_id, self.ENTRY_SLOT_FIELD: slot}
 		if fake_index is not None:
 			values[self.ENTRY_FAKE_FIELD] = 1
 			values[self.ENTRY_FAKE_INDEX_FIELD] = fake_index
+			values.update(self.fake_looks.get(slot, {}))
+		else:
+			values.update(self.real_looks.get(node_id, {}))
 		for i, width in enumerate(self.ENTRY_BITS):
-			# shortcut: the other fields are 0 (meaning unknown); fill from captures when needed.
+			# f17 (-> slot+0x3a) is the team number (counted per team by FUN_0010a470), 0 outside
+			# Team mode. shortcut: f12 (-> slot+0x10) stays 0, meaning unknown (the local player's
+			# own slot leaves it 0 too). AI cosmetic fields beyond random_look are 0.
 			stream.bits(values.get(i, 0), width)
 
+	def race_ai_count(self, real_players):
+		"""AI racers for this race: --ai N is fixed; --ai random (-1) fills up to the race size."""
+		if self.ai_players >= 0:
+			return self.ai_players
+		return max(0, self.race_size - real_players)
+	
 	def roster_entries(self):
 		"""(node, slot, fake_index) for every racer: real players first, then AI fake players."""
 		entries = [(c.node_id, slot, None) for slot, c in enumerate(self.ready_clients())]
-		count = min(self.ai_players, 99 - len(entries), 128)
+		count = min(self.race_ai_count(len(entries)), 99 - len(entries), 128)
 		if count > 0:
 			if len(self.fake_indexes) != count:
 				self.fake_indexes = random.sample(range(128), count)
+				self.fake_names = {len(entries) + i: n.encode("utf-8")[:31] for i, n in
+					enumerate(random.sample(fz99_data.FAKE_PLAYER_NAMES, count))}
+				self.fake_looks = {len(entries) + i: random_look() for i in range(count)}
 			entries += [(0x402, len(entries) + i, idx) for i, idx in enumerate(self.fake_indexes)]
 		return entries
 
@@ -464,6 +551,33 @@ class EagleServer:
 		# Wire 26: name[32] + player fields. Answer with the roster:
 		#   wire 28 (count s8 + entries) to the joining player, wire 29 (one entry) to everyone else.
 		self.names[client.node_id] = bytes(stream.bits(8) for _ in range(32)).rstrip(b"\0")
+		# Then u32, u4 u4 u4 u5 u5 ...: the player's machine selection, the same widths as roster
+		# fields 0, 1, 2, 4, 5 (machine + its choices). Copy them so the roster keeps the player's pick.
+		value_b4 = stream.bits(32)  # FUN_000f6a94 -> FUN_000f7da4 (0 when absent)
+		# Wire 26 order (FUN_0019550c -> FUN_00192cbc): machine, save+0x8548[m], save+0x8558[m],
+		# +0x8568[m], +0x8578[m]. Roster field -> slot byte (FUN_000e8298): f0->+4, f1->+6, f2->+5,
+		# f4->+7, f5->+0xc, and the queue fills +5 from 0x8548 and +6 from 0x8558 (FUN_00175ea8),
+		# so 0x8548 goes to f2 and 0x8558 to f1.
+		machine, c8548, c8558 = stream.bits(4), stream.bits(4), stream.bits(4)
+		looks = {0: machine, 2: c8548, 1: c8558, 4: stream.bits(5), 5: stream.bits(5)}
+		# Rest of wire 26 -> roster fields, per the local-player slot fill FUN_0018eae0 -> FUN_000e7020:
+		# u1 f3, u16 f13 (SkillRating, save+0x8418), u16 f14 (level from XP save+0x8428,
+		# FUN_001b2608), 6xu8 + u3 + u4 + u4 (not roster fields), u7 f16 (sum of 4 counters at
+		# save+0x84e0, capped 100, FUN_001bc314), u1 (0), 3xu5 f22-24 = auto-emotes on KO / crash / finish
+		# (save+0x93f0.., FUN_001bf098; 0 when the EmotesOn option, save+0x8594 bit 3, is off).
+		looks[3], looks[13], looks[14] = stream.bits(1), stream.bits(16), stream.bits(16)
+		# 6xu8 = the schedule's current vote pair, 2 x (TrackId, VariationId, TrackType) like wire 37
+		# (FUN_000f2fc0, GameScheduleV1); u3 = feature bitmask (FUN_000f35a0); u4 u4 (FUN_000f39e0).
+		pair = [stream.bits(8) for _ in range(6)]
+		extra = (stream.bits(3), stream.bits(4), stream.bits(4))
+		self.schedule_pairs[client.node_id] = pair
+		logger.info("Node %i u32 %#x, schedule pair %s, extra %s", client.node_id, value_b4, pair, extra)
+		looks[16] = stream.bits(7)
+		stream.bits(1)
+		looks[22], looks[23], looks[24] = stream.bits(5), stream.bits(5), stream.bits(5)
+		looks[self.ENTRY_FAKE_INDEX_FIELD] = 0xFF  # real players: no FakePlayerInfoList entry
+		self.real_looks.setdefault(client.node_id, {}).update(looks)
+		logger.info("Node %i machine fields %s", client.node_id, self.real_looks[client.node_id])
 		logger.info("Player info from node %i: name=%r", client.node_id, self.names[client.node_id])
 
 		# Wire 28 (decoder case 0x0c) is s8 count + a FIXED array of 4 entries, so send chunks of 4 and
@@ -510,6 +624,8 @@ class EagleServer:
 		if not self.countdown_running:  # a new race in the same session: reset per-race state
 			self.votes, self.loaded, self.race_started = {}, set(), False
 			self.finished, self.race_ended = {}, False
+			self.race_stats = {}
+			self.race_size = pick_race_size()  # with --ai random: total racers for this race
 		self.vote_options = pick_vote_options()
 		logger.info("Vote options: %s", [n for _, _, n in self.vote_options])
 		for c in self.ready_clients():
@@ -525,7 +641,20 @@ class EagleServer:
 			self.group.start_soon(self.vote_countdown)
 	
 	async def on_logged(self, client, stream, payload):
-		logger.info("Node %i sent wire %s: %s", client.node_id, "31", bytes(payload).hex())
+		# Wire 31 (idx 0x0f): sent twice before the start; the client handler for the same index
+		# (FUN_00196fc8 -> FUN_000f2378) updates a player's settings, so relay it to the others.
+		# s16, s8, then the machine's 6-byte pilot-card record (save+0x83f0 + machine*6, same order
+		# as the rival cards: CarRotation, Background, Border, Badges[3]) sent as Background (f18),
+		# Border (f6), Badges (f19-21), CarRotation (f15); keep them for rosters sent later.
+		stream.bits(16); stream.bits(8)
+		looks = self.real_looks.setdefault(client.node_id, {})
+		looks[18], looks[6] = stream.bits(7), stream.bits(5)
+		looks[19], looks[20], looks[21] = stream.bits(8), stream.bits(8), stream.bits(8)
+		looks[15] = stream.bits(5)
+		logger.info("Node %i sent wire 31: %s (relayed)", client.node_id, bytes(payload).hex())
+		for other in self.ready_clients():
+			if other != client:
+				await other.send_rpc(client.node_id, 31, payload)
 	
 	def race_laps(self):
 		# Byte 0 of the 26-byte race settings is lapCount (field names from FUN_001dd210: lapCount,
@@ -548,6 +677,12 @@ class EagleServer:
 			return
 		state = parse_player_state(payload)
 		race_time, progress = state[0], state[9]
+		# shortcut: research log, one decoded state per second, to find which field is the race place.
+		second = int(time.monotonic())
+		if self.state_log_second.get(client.node_id) != second:
+			self.state_log_second[client.node_id] = second
+			logger.info("Node %i state sample %s", client.node_id,
+				[round(v, 3) if isinstance(v, float) else v for v in state])
 		if progress < self.race_laps():
 			return
 		# Finished: tell everyone with wire 81 (idx 0x41 -> race scene FUN_0017347c): u8 racer slot
@@ -575,9 +710,17 @@ class EagleServer:
 			variation = classic[0] if kind == "ClassicMiniPrix" and classic else min(layouts)
 		return layouts[variation].encode()
 	
+	async def on_race_stats(self, client, stream, payload):
+		# Wire 47 (FUN_00170574 <- FUN_00171e70, every few seconds): two u32 from the player's car:
+		# +0x520 = Super Sparks collected (FUN_0015e52c -> FUN_00124800), +0x524 = brawler points
+		# (FUN_00124894: LevelUpPoints BrawlerPoints, Collide 1 / SpinAttack 3 / KO 25).
+		a, b = stream.bits(32), stream.bits(32)
+		self.race_stats[client.node_id] = (a, b)
+		logger.info("Node %i race stats: a=%i b=%i", client.node_id, a, b)
+	
 	async def on_crash_out(self, client, stream, payload):
-		# Wire 61 (two s8, seen as 00 ff): sent when the player crashes out (KO). Count the player as
-		# done so the race can end; the other values are not understood yet (attacker slot?).
+		# Wire 61 (FUN_0016fd14 from 0x16fcfc): s8 racer slot that crashed out, s8 slot of the car
+		# that last hit it (FUN_001324ec) or -1 (0xff) for none. Count the player as done.
 		logger.info("Node %i crashed out (wire 61: %s)", client.node_id, bytes(payload).hex())
 		if not self.race_started or self.race_ended or client.node_id in self.finished:
 			return
@@ -593,13 +736,23 @@ class EagleServer:
 	async def end_race(self, delay=3):
 		# Wire 45 (idx 0x1d, no args -> race scene FUN_001741cc): ends the race (state eb3fa0, results).
 		await anyio.sleep(delay)
+		# The results list only holds racers announced with wire 81 (race scene FUN_0017347c calls
+		# FUN_000b2de4 for every slot; the time is only used for the receiving player's own slot).
+		# The AI racers are simulated by the games, not here, so announce them all now.
+		# (No score messages: wires 78/79/82/83 are the game-type-1 (team) scoring system; the client
+		# only runs it when FUN_000e641c(gameType) == 1. Normal 99 races are game type 0.)
+		# (Announcing the AI racers with wire 81 here only produced "finished" pop-ups and coincided
+		# with an empty results screen, so it was removed.)
 		logger.info("All players finished: ending the race")
 		for c in self.ready_clients():
 			await c.send_rpc(0, 0x1d + PacketType.RPC, b"")
 	
 	async def on_race_state(self, client, stream, payload):
-		# Wire 34 (one s8), sent right after the race-start messages. Meaning unknown; logged only.
-		logger.info("Node %i sent wire 34: %s", client.node_id, bytes(payload).hex())
+		# Wire 34 (FUN_001775c4 <- FUN_001773f0): s8 = the player's final vote, sent when wire 38 locks
+		# the vote (the selected option, or the schedule's default when none was picked).
+		vote = stream.bits(8)
+		self.final_votes[client.node_id] = vote - 256 if vote > 127 else vote
+		logger.info("Node %i final vote: %i", client.node_id, self.final_votes[client.node_id])
 	
 	async def on_race_loaded(self, client, stream, payload):
 		# Wire 40 (one s64): sent when the course has finished loading. Once every player has sent it,
@@ -637,6 +790,16 @@ class EagleServer:
 	async def start_race(self):
 		# After the vote the server announces the result and starts the race. Each message sets a bit in
 		# client +0x91d7; all of 1|2|4 -> FUN_001783c8 (race start). Missing bit 4 for 2400 frames -> 0x22.
+		# Wire 38 (idx 0x16, FUN_00197138, no args) first: it clears +0x916c, so the queue locks the vote
+		# (FUN_001773f0(queue, 0)) and sends the player's final choice as wire 34; wait for those.
+		self.final_votes = {}
+		for c in self.ready_clients():
+			await c.send_rpc(0, 0x16 + PacketType.RPC, b"")
+		for _ in range(20):
+			if all(c.node_id in self.final_votes for c in self.ready_clients()):
+				break
+			await anyio.sleep(0.05)
+		self.votes.update(self.final_votes)
 		votes = [v for v in self.votes.values() if v in (0, 1)]
 		counts = [votes.count(i) for i in range(2)]
 		best = max(counts)
@@ -648,11 +811,9 @@ class EagleServer:
 		start_time = int(time.monotonic() * 1000) + 30000  # same clock as ping/pong (server time)
 		self.race_start_time = start_time
 		tally = bytes(counts)  # one count per vote option (two tracks)
-		logger.info("Starting race: vote=%i tally=%s name=%r start_time=%i", winner, list(tally), name, start_time)
+		seed = secrets.randbits(32)
+		logger.info("Starting race: vote=%i tally=%s name=%r start_time=%i seed=%#x", winner, list(tally), name, start_time, seed)
 		for c in self.ready_clients():
-			# Wire 38 (idx 0x16, FUN_00197138, no args): clears +0x916c, so the queue locks the vote
-			# (FUN_001773f0(queue, 0) -> FUN_00053864).
-			await c.send_rpc(0, 0x16 + PacketType.RPC, b"")
 			# Wire 39 (idx 0x17 -> ctx slot 0xa8 -> queue -> FUN_000539b0): bytes = vote count per option.
 			# Sets match +0x51f9, which plays the tally and then reaches the "Finish" state.
 			out = streams.BitStreamOut(">")
@@ -664,15 +825,18 @@ class EagleServer:
 			out.bits(len(name), 8); out.write(name)
 			out.bits(len(settings), 8); out.write(settings)
 			await c.send_rpc(0, 0x35 + PacketType.RPC, out.get())
-			# Wire 51 (idx 0x23, FUN_000f0278): bytes, >= 30-byte race config at ctx+0x9040. -> bit 2
-			# shortcut: all zeros; fill from a capture once the field meanings are known.
+			# Wire 51 (idx 0x23, FUN_000f0278): bytes = the game's RaceSettings table (30 bytes). -> bit 2
 			out = streams.BitStreamOut(">")
+			# shortcut: zeros again - sending the real RACE_SETTINGS_51 coincided with the AI cars
+			# driving before GO (snail takeover/control modes?); re-test it alone before re-enabling.
 			out.bits(30, 8); out.write(bytes(30))
 			await c.send_rpc(0, 0x23 + PacketType.RPC, out.get())
-			# Wire 57 (idx 0x29, FUN_00196a64): bytes course name, u32 (ctx+0x9010), s64 start time. -> bits 1|4
+			# Wire 57 (idx 0x29, FUN_00196a64 -> FUN_000f2644): bytes course name, u32 course random
+			# seed (ctx+0x9010 -> scene vt+0x480 -> FUN_001405d8/FUN_00140864, seeds the course
+			# variant picks; the same for every player), s64 start time. -> bits 1|4
 			out = streams.BitStreamOut(">")
 			out.bits(len(name), 8); out.write(name)
-			out.bits(len(self.ready_clients()), 32)
+			out.bits(seed, 32)
 			out.bits(start_time, 64)
 			await c.send_rpc(0, 0x29 + PacketType.RPC, out.get())
 
