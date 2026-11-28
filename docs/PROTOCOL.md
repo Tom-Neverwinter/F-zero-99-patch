@@ -1,7 +1,7 @@
 # F-Zero 99 online protocol notes
 
-Reverse-engineered from F-Zero 99 **1.5.6** (executable build `BBB005CC…`). All addresses are
-offsets in that executable. These notes are what `server/` implements.
+Observed behaviour of F-Zero 99 **1.5.6** (executable build `BBB005CC…`) on the wire. This is the
+specification `server/` implements; it describes messages and their effects, not the game's code.
 
 ## Overview
 
@@ -32,8 +32,8 @@ F-Zero 99's Eagle login values:
 
 | What | Requirement | If wrong |
 |---|---|---|
-| NodeNotice type 4 (all nodes) | Must include **node 0** (the server). libeagle `FUN_00217980` rejects the notice otherwise. | The server node never becomes "connected", every server RPC is dropped silently, and error 2623-0001 appears after about 9 s. |
-| LOGIN_RESULT | `u32 result`, **`u8 status` = 1**, `u16 len` + user id. `FUN_000e9ee0` marks the race connection ready only if status is 1. | Stuck on the loading screen. |
+| NodeNotice type 4 (all nodes) | Must include **node 0** (the server). The game rejects the notice otherwise. | The server node never becomes "connected", every server RPC is dropped silently, and error 2623-0001 appears after about 9 s. |
+| LOGIN_RESULT | `u32 result`, **`u8 status` = 1**, `u16 len` + user id. The game treats the race connection as ready only if status is 1. | Stuck on the loading screen. |
 
 ## RPC encoding
 
@@ -42,8 +42,6 @@ F-Zero 99's Eagle login values:
 - `bytes` = 8-bit length, then the bytes.
 - Some arguments are **fixed-size arrays**. A payload that is too short fails to decode and is
   **dropped without any error**.
-- The decoder is `FUN_000ea020`. Its callback table maps each index to a stub, and the stub calls a
-  slot of the client vtable at `0xeb6908`.
 
 ## Match flow
 
@@ -123,12 +121,12 @@ Wires 78, 79, 82 and 83 are the scoring feed of **game type 1** (Team mode; the 
 `gameType == 1`). Normal 99 races are game type 0 and don't use them. In Team mode each client reports
 its five category totals (wire 82) and the server shares them (83 per category, 78 totals).
 
-**XP** is added by the game itself at the end of the race (`FUN_001b6504`): finish/rank-out/crash bonus,
+**XP** is added by the game itself at the end of the race: finish/rank-out/crash bonus,
 rank points for the player's place, KO points and category bonuses, from SystemData/LevelUpPoints.
 
 ## 26-byte race settings
 
-Field names come from the game (`FUN_001dd210`):
+Field names as the game labels them:
 
 | Byte | Field | Byte | Field |
 |---|---|---|---|

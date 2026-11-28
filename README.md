@@ -82,6 +82,17 @@ Not yet done:
 
 See [`server/README.md`](server/README.md).
 
+## What this repository contains
+
+- **No Nintendo code, keys or assets.** The game's NEX access key and data keys appear nowhere in
+  the repository or its history; the patch overwrites the access key with a public one of our own.
+- **The server is written against [`docs/PROTOCOL.md`](docs/PROTOCOL.md)**, a description of the
+  messages and their observed effects. It contains no code or data copied from the game.
+- **Identifiers needed to talk to the game:** track and layout names and ids (`server/fz99_data.py`),
+  message numbers and field layouts. AI racer names are our own.
+- **Patches:** `make_patch.py` writes only our own strings. `make_ai_patch.py` copies the few game
+  instructions it needs from *your* copy of the game at build time, so no prebuilt AI patch is shipped.
+
 ## Disclaimer
 
 Not affiliated with or endorsed by Nintendo. F-Zero is a trademark of Nintendo.
